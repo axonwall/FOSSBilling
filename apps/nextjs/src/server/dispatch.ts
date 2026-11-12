@@ -32,6 +32,15 @@ export interface CallContext {
   session: SessionInfo | null;
   /** Whether any session cookie was presented (drives CSRF enforcement). */
   hasSessionCookie: boolean;
+  /** Raw `Origin` header value, when the caller forwarded one (HTTP
+   * route only). PHP's checkGuestAuthentication rejects guarded guest
+   * login/cart calls whose present Origin mismatches SYSTEM_URL
+   * (B-M3); the seam needs the raw header because in-process callers
+   * have none — an absent Origin passes, exactly as on PHP. */
+  origin?: string;
+  /** Raw `Sec-Fetch-Site` header value, when forwarded (HTTP route
+   * only). PHP rejects the guarded guest calls on `cross-site` (B-M3). */
+  secFetchSite?: string;
   /** Raw Authorization header value, when the caller forwarded one.
    * The seam reads it for PHP's Basic api_token login (see
    * session.ts loginWithApiToken); it is never logged. The HTTP
@@ -199,5 +208,68 @@ export function enforceCsrf(ctx: CallContext, presented: string | undefined) {
     !timingSafeTokenEqual(cookie, ctx.session.csrfToken)
   ) {
     throw new FbError("CSRF token invalid", 403);
+  }
+}
+
+/** Guest methods PHP's checkGuestAuthentication guards
+ * (Api\Controller\Client.php:250-280): client_login, client_create,
+ * staff_login, cart_add_item, cart_remove_item, cart_apply_promo,
+ * cart_remove_promo, cart_reset, cart_set_currency. The key here is
+ * `${module}_${method}`, which is exactly the string PHP receives
+ * for these routes (guest/staff/login -> staff_login, and so on). */
+export const GUEST_ORIGIN_METHODS = new Set([
+  "client_login",
+  "client_create",
+  "staff_login",
+  "cart_add_item",
+  "cart_remove_item",
+  "cart_apply_promo",
+  "cart_remove_promo",
+  "cart_reset",
+  "cart_set_currency",
+]);
+
+/**
+ * Origin / Sec-Fetch-Site check, mirroring PHP's
+ * checkGuestAuthentication (B-M3): for the guarded guest methods, a
+ * present Origin that differs from the expected origin (SYSTEM_URL's
+ * scheme+host, compared case-insensitively) or a Sec-Fetch-Site of
+ * `cross-site` throws 403 `Invalid request origin`. An absent Origin
+ * passes; anything outside the guarded set is untouched. The caller
+ * supplies the expected origin; when it cannot be determined
+ * (undefined) the Origin comparison is skipped but the
+ * Sec-Fetch-Site check still runs — it needs no config.
+ *
+ * No session gate: PHP checks the session nonce BEFORE the origin
+ * inside the same function, and a TS primed-guest call carries no
+ * session row at all (__prime issues only the CSRF cookie, no
+ * fossbilling_session) — gating on ctx.session would make the check
+ * never fire for exactly the primed guest logins PHP guards. When a
+ * session exists, enforceCsrf has already run first (bad token 403s
+ * before this point), preserving PHP's nonce-first order. When there
+ * is no session, TS has no nonce to check (the documented K1
+ * unprimed-guest divergence); the origin check still runs — PHP
+ * 403s those calls on CSRF, so a 403 here for an evil origin or a
+ * cross-site fetch is outcome-faithful, while a matching or absent
+ * Origin still proceeds exactly as before.
+ */
+export function enforceGuestOrigin(
+  ctx: CallContext,
+  role: string,
+  methodKey: string,
+  expectedOrigin: string | undefined,
+): void {
+  if (role !== "guest" || !GUEST_ORIGIN_METHODS.has(methodKey)) return;
+  if (ctx.secFetchSite === "cross-site") {
+    throw new FbError("Invalid request origin", 403);
+  }
+  const origin = ctx.origin;
+  if (
+    typeof origin === "string" &&
+    origin !== "" &&
+    expectedOrigin !== undefined &&
+    origin.toLowerCase() !== expectedOrigin.toLowerCase()
+  ) {
+    throw new FbError("Invalid request origin", 403);
   }
 }
