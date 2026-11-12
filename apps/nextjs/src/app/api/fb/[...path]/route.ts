@@ -138,6 +138,8 @@ async function proxy(req: NextRequest, ctx: { params: Promise<{ path: string[] }
       session,
       hasSessionCookie: !!cookieHeader?.includes("fossbilling_session="),
       authorization: req.headers.get("authorization") ?? undefined,
+      origin: req.headers.get("origin") ?? undefined,
+      secFetchSite: req.headers.get("sec-fetch-site") ?? undefined,
       setCookies: [] as string[],
     };
     return await dispatchSeamCall(
