@@ -18,6 +18,10 @@ import { FbError } from "./dispatch";
 import type { CallContext } from "./dispatch";
 import { getDb } from "./db";
 import { hasPermission, requirePermission } from "./permissions";
+import {
+  finalizationRequired,
+  FINALIZATION_DISPATCHER_MESSAGE,
+} from "./modules/cron";
 
 export const ADMIN_GUARDS: Record<string, [string, string | null][]> = {
   "admin/activity/log": [["activity", "manage"]],
@@ -457,23 +461,68 @@ async function isModuleActive(module: string): Promise<boolean> {
 }
 
 /**
+ * PHP's UpdateFinalization::ALLOWED_ADMIN_API_CALLS, verbatim
+ * (src/library/FOSSBilling/UpdateFinalization.php). These are the
+ * ONLY admin calls the Api Controller lets through while
+ * finalization is required. NOTE: admin/cron/run is NOT in the set —
+ * it 503s with the dispatcher message, like every other non-allowed
+ * admin call (its handler-level check stays as a backup, but the
+ * gate above now fires first). The three system/* entries are
+ * removed endpoints in TS (REMOVED_SYSTEM_ADMIN), so on TS they
+ * answer the removal error rather than executing; only
+ * profile/logout is live on both stacks. That removal is a settled
+ * R1 decision, not part of C-F5 — the freeze invariant (no admin
+ * mutation while pending) still holds for them, with a different
+ * error envelope.
+ */
+export const ALLOWED_ADMIN_FINALIZATION_CALLS = new Set([
+  "system_update_finalization_status",
+  "system_finalize_update",
+  "system_complete_update_finalization",
+  "profile_logout",
+]);
+
+/**
+ * PHP's UpdateFinalization::isAdminApiCallAllowed($class, $method):
+ * $call = str_starts_with($method, $class . '_') ? $method
+ * : "{$class}_{$method}"; in_array($call, ALLOWED, true). The seam
+ * passes the bare method here, so the join is normally just
+ * `${module}_${method}`; the prefix branch mirrors PHP line for
+ * line for callers that pass an already-joined method.
+ */
+export function isAdminApiCallAllowed(module: string, method: string): boolean {
+  const call = method.startsWith(`${module}_`) ? method : `${module}_${method}`;
+  return ALLOWED_ADMIN_FINALIZATION_CALLS.has(call);
+}
+
+/**
  * Dispatcher-level gates (Api\\Dispatcher::dispatchWithArguments),
  * consulted by the seam route after CSRF and before the handler, in
  * PHP's order:
+ *  0. Finalization (503) — admin role only: while finalization is
+ *     required, EVERY admin call NOT in
+ *     UpdateFinalization::ALLOWED_ADMIN_API_CALLS gets the dispatcher
+ *     message (Api\\Controller\\Client::checkUpdateFinalization,
+ *     which runs before the dispatcher). This precedes activation
+ *     (715) exactly as on PHP: a non-allowed call to a non-installed
+ *     module 503s, it does not 715. (C-F5: previously only
+ *     admin/cron/run was gated, inside its own handler.)
  *  1. Identity (201) — the API controller authenticates before the
  *     dispatcher runs, so an unauthenticated caller gets 201 even for
- *     a non-installed module.
+ *     a non-installed module. (Checked first here because the seam
+ *     route performs auth before the gates; the 503 in step 0 only
+ *     fires for an authenticated admin, as on PHP.)
  *  2. Activation (715) — every role: `FOSSBilling module <mod> is
  *     not installed/activated` for non-core, non-installed modules.
  *  3. Admin module access (725) — admin role only:
  *     `You do not have access to the <mod> module` when
  *     hasPermission(identity, module) is false. This fires before the
  *     method body, so it also gates is_allowed and get_navigation
- *     themselves, and every unguarded endpoint.
+ *     themselves, and every unguarded endpoint. SKIPPED for an
+ *     allowed finalization call while finalization is required
+ *     (Api\\Dispatcher::isAllowedAdminFinalizationCall) — the
+ *     finalization flow must work even when permission data is stale.
  *  4. Method guards (403) — the ADMIN_GUARDS table above.
- * The update-finalization bypass (a pending update lets certain admin
- * calls skip gate 3) is not modeled: the reference install has no
- * update finalization pending.
  * Precedence note, as with the method guards: PHP validates
  * RequiredParams between gates 3 and 4, so a call that is BOTH
  * param-invalid AND method-denied gets the param error from PHP but
@@ -482,12 +531,23 @@ async function isModuleActive(module: string): Promise<boolean> {
 export async function enforceDispatcherGates(ctx: CallContext, role: string, module: string, method: string) {
   if (role === "admin" && !ctx.session?.admin) throw new FbError("Authentication Failed", 201);
   if (role === "client" && !ctx.session?.client) throw new FbError("Authentication Failed", 201);
+  // C-F5: the finalization gate is dispatcher-level, not per-handler.
+  // PHP's Api Controller 503s here, before activation/module-access,
+  // so the check sits before isModuleActive below.
+  const pendingFinalization = role === "admin" && finalizationRequired();
+  if (pendingFinalization && !isAdminApiCallAllowed(module, method)) {
+    throw new FbError(FINALIZATION_DISPATCHER_MESSAGE, 503);
+  }
   if (!await isModuleActive(module)) {
     throw new FbError(`FOSSBilling module ${module} is not installed/activated`, 715);
   }
   if (role === "admin") {
     const adminId = ctx.session!.admin!.id;
-    if (!await hasPermission(adminId, module)) {
+    // Dispatcher bypass: an allowed finalization call skips the
+    // module-access check while finalization is required (PHP
+    // Dispatcher::dispatchWithArguments / isAllowedAdminFinalizationCall).
+    const finalizationBypass = pendingFinalization && isAdminApiCallAllowed(module, method);
+    if (!finalizationBypass && !await hasPermission(adminId, module)) {
       throw new FbError(`You do not have access to the ${module} module`, 725);
     }
   }
