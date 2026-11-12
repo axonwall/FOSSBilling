@@ -42,13 +42,22 @@ class Parser {
       case "s": {
         const colon = this.s.indexOf(":", this.i + 2);
         const len = parseInt(this.s.slice(this.i + 2, colon), 10);
-        // Length is in bytes; session data here is ASCII/UTF-8 — slice by
-        // code units after decoding byte length conservatively: PHP strings
-        // in these rows are plain text, so index by characters is safe for
-        // the attribute keys/values we read (ids, emails, tokens).
+        // PHP lengths are BYTES (UTF-8), not code units: 'café' is
+        // s:5, not s:4. Walk code points from `start`, consuming `len`
+        // bytes, to find the code-unit end — slicing by code units
+        // swallowed the closing quote (and the next segment's first
+        // byte) for any multibyte value. Offsets stay in code units,
+        // so parseSessionContent/replaceSessionSegment keep working.
         const start = colon + 2;
-        const v = this.s.slice(start, start + len);
-        this.i = start + len + 2;
+        let bytes = 0;
+        let end = start;
+        while (end < this.s.length && bytes < len) {
+          const cp = this.s.codePointAt(end)!;
+          bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+          end += cp > 0xffff ? 2 : 1;
+        }
+        const v = this.s.slice(start, end);
+        this.i = end + 2;
         return v;
       }
       case "a": {

@@ -26,6 +26,7 @@ import { Pool } from "pg";
 import { DbSqlite, type Db } from "../src/server/db";
 import { DbPg } from "../src/server/pg";
 import { readConfigFile } from "../src/server/config-store";
+import { normalizePort } from "../src/server/install-config";
 import {
   completeFinalization,
   finalizeAndComplete,
@@ -83,6 +84,17 @@ export async function main(argv: string[]): Promise<number> {
         console.error("finalize-update FAILED: sqlite config has no db.path.");
         return 1;
       }
+      // The tool operates on an EXISTING install: a missing (or empty)
+      // sqlite file is a typo'd path, not a fresh install. Without this
+      // guard DatabaseSync + the schema sync fabricate a fresh empty
+      // schema in the typo file and report success while the real DB is
+      // never touched. Refuse before opening, so no file is created.
+      if (!fs.existsSync(dbPath) || fs.statSync(dbPath).size === 0) {
+        console.error(
+          `finalize-update FAILED: sqlite database does not exist or is empty: ${dbPath} (refusing to create a fresh database for an existing install)`,
+        );
+        return 1;
+      }
       const conn = new DatabaseSync(dbPath);
       db = new DbSqlite(conn);
       platform = "sqlite";
@@ -90,7 +102,11 @@ export async function main(argv: string[]): Promise<number> {
     } else if (driver === "pdo_pgsql") {
       const pool = new Pool({
         host: typeof dbConfig?.["host"] === "string" ? (dbConfig["host"] as string) : "127.0.0.1",
-        port: typeof dbConfig?.["port"] === "number" ? (dbConfig["port"] as number) : 5432,
+        // PHP-origin configs commonly carry a string port ('59999');
+        // normalizePort (same semantics as the installer/config layer:
+        // int/string -> int in 1..65535, else the default) so a string
+        // port connects where configured instead of falling back to 5432.
+        port: normalizePort(dbConfig?.["port"], 5432) ?? 5432,
         database: typeof dbConfig?.["name"] === "string" ? (dbConfig["name"] as string) : "fossbilling",
         user: typeof dbConfig?.["user"] === "string" ? (dbConfig["user"] as string) : "fossbilling",
         password: typeof dbConfig?.["password"] === "string" ? (dbConfig["password"] as string) : "",
