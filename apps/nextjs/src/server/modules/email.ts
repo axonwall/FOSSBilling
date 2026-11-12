@@ -777,7 +777,13 @@ register("admin", "email", "template_send", async (ctx) => {
   requireAdmin(ctx);
   if (!ctx.params.code) throw new FbError("Template code not passed");
   const code = ctx.params.code;
-  const has = (k: string) => ctx.params[k] !== undefined && ctx.params[k] !== null && ctx.params[k] !== "";
+  // D-2: PHP empty() / >0 semantics, not mere presence: the API
+  // layer uses !empty() and the service uses >0, so "0" counts as
+  // ABSENT (a "0" to_client/to_staff must not block or swallow a
+  // generic `to` send). phpTruthy() is the same PHP truthiness used
+  // elsewhere in this module ("0", "", 0, false, null, undefined
+  // are all falsy).
+  const has = (k: string) => phpTruthy(ctx.params[k]);
   if (!has("to") && !has("to_staff") && !has("to_client")) {
     throw new FbError("Receiver is not defined. Define to or to_client or to_staff parameter");
   }
@@ -857,9 +863,11 @@ register("admin", "email", "template_send", async (ctx) => {
   // _sendFromQueue path batch_sendmail uses; throw_exceptions
   // rethrows the (possibly truncated) send error. Attachments are
   // still dropped (pre-existing gap, not transport work). PHP enters
-  // the staff branch whenever to_staff was passed, even with an empty
-  // staff list (sent stays false) — and it parses the template once
-  // first, so a staff-referencing template still throws.
+  // the staff branch whenever to_staff was passed with a truthy
+  // value, even with an empty staff list (sent stays false) — and it
+  // parses the template once first, so a staff-referencing template
+  // still throws. A "0" to_staff is falsy in PHP (D-2), so it takes
+  // the generic branch instead.
   const sendNowRaw = ctx.rawParams && "send_now" in ctx.rawParams ? ctx.rawParams.send_now : ctx.params.send_now;
   const throwRaw = ctx.rawParams && "throw_exceptions" in ctx.rawParams ? ctx.rawParams.throw_exceptions : ctx.params.throw_exceptions;
   const sendNow = phpTruthy(sendNowRaw);
