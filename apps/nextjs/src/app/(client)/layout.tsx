@@ -9,6 +9,8 @@ export default function ClientLayout({ children }: { children: React.ReactNode }
           <Link href="/" className="font-semibold">
             FOSSBilling
           </Link>
+          <Link href="/products">Products</Link>
+          <Link href="/cart">Cart</Link>
           <Link href="/dashboard">Dashboard</Link>
           <Link href="/orders">Orders</Link>
           <Link href="/invoices">Invoices</Link>

@@ -45,6 +45,8 @@ export default async function ClientHome() {
       )}
 
       <nav className="mt-6 flex gap-4 text-sm text-blue-700 underline">
+        <Link href="/products">Browse products</Link>
+        <Link href="/cart">Cart</Link>
         <Link href="/dashboard">Dashboard</Link>
         <Link href="/invoices">My invoices</Link>
         <Link href="/login">Sign in</Link>
