@@ -30,6 +30,7 @@
 import {
   FbError,
   enforceCsrf,
+  enforceGuestOrigin,
   envelope,
   findHandler,
   findMagicHandler,
@@ -42,6 +43,7 @@ import {
 } from "./ratelimit";
 import { enforceDispatcherGates } from "./guards";
 import { loginWithApiToken, parseBasicAuth, type SessionInfo } from "./session";
+import { publicOrigin } from "./public-url";
 import { REMOVED_SYSTEM_ADMIN } from "./modules/system";
 import {
   REMOVED_EXTENSION_ADMIN,
@@ -202,6 +204,18 @@ export async function dispatchSeamCall(
       if (basic.username !== role) throw new FbError("Authentication Failed", 203);
       tokenSession = await loginWithApiToken(ctx, basic.username, basic.password);
     } else {
+      // B-M1: PHP's requireSessionAuth throws 201 for the unlogged
+      // role BEFORE _checkCSRFToken runs, so a wrong-role session
+      // with a bad token 201s, never 403s. Check identity before
+      // CSRF here. Removed endpoints keep the old order (their
+      // deliberate K2 hoist answers the removal error before
+      // identity, with CSRF still first).
+      if (!isRemoved) {
+        if (role === "admin" && !ctx.session?.admin)
+          throw new FbError("Authentication Failed", 201);
+        if (role === "client" && !ctx.session?.client)
+          throw new FbError("Authentication Failed", 201);
+      }
       enforceCsrf(ctx, presentedCsrf);
     }
   } else {
@@ -227,6 +241,23 @@ export async function dispatchSeamCall(
           }
         : ctx;
     await enforcePostAuthLimit(role, methodKey, limitCtx);
+    // B-M3: PHP's checkGuestAuthentication (after the rate limit,
+    // before dispatch) rejects guarded guest login/cart calls with a
+    // mismatched Origin or a cross-site fetch. The HTTP route
+    // forwards the raw headers as ctx.origin / ctx.secFetchSite;
+    // in-process callers carry none, so they pass exactly as a
+    // no-Origin request does on PHP. The expected origin is
+    // SYSTEM_URL's scheme+host via publicOrigin(); when it cannot be
+    // determined the Origin comparison is skipped (see dispatch).
+    if (role === "guest") {
+      let expectedOrigin: string | undefined;
+      try {
+        expectedOrigin = publicOrigin();
+      } catch {
+        expectedOrigin = undefined;
+      }
+      enforceGuestOrigin(ctx, role, methodKey, expectedOrigin);
+    }
     // R2a dispatcher gates (Api\Dispatcher order: identity 201,
     // activation 715, admin module access 725, method guards 403).
     await enforceDispatcherGates(ctx, role, module, gateMethod);

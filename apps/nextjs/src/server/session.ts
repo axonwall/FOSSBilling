@@ -105,6 +105,22 @@ export async function loginAsAdmin(ctx: CallContext, admin: Identity): Promise<S
   const attrs: Record<string, string | number | Record<string, string | number | null>> = {
     csrf_token: token,
   };
+  // B-M2: PHP login regenerates the session id but KEEPS the
+  // attribute bag, so a client identity established before this staff
+  // login survives in the new session. Carry the other identity over
+  // in the form readSession accepts: the array form when the old
+  // identity carried email/name, else the bare client_id.
+  if (old?.client) {
+    if (old.client.email !== undefined || old.client.name !== undefined) {
+      attrs["client"] = {
+        id: old.client.id,
+        email: old.client.email ?? null,
+        name: old.client.name ?? null,
+      };
+    } else {
+      attrs["client_id"] = old.client.id;
+    }
+  }
   attrs["admin"] = { id: admin.id, email: admin.email ?? null, name: admin.name ?? null };
   const id = randomBytes(16).toString("hex");
   const empty = phpSerialize({});
@@ -113,7 +129,13 @@ export async function loginAsAdmin(ctx: CallContext, admin: Identity): Promise<S
   // Deliberately no deleteSessionRow(old.id): PHP leaves the old row.
   ctx.setCookies.push(`fossbilling_session=${id}; Path=/; HttpOnly; SameSite=Lax`);
   ctx.setCookies.push(`fossbilling_csrf=${token}; Path=/`);
-  ctx.session = { id, csrfToken: token, csrfCookie: token, admin: { id: admin.id, email: admin.email, name: admin.name } };
+  ctx.session = {
+    id,
+    csrfToken: token,
+    csrfCookie: token,
+    ...(old?.client ? { client: old.client } : {}),
+    admin: { id: admin.id, email: admin.email, name: admin.name },
+  };
   return ctx.session;
 }
 export async function ensureSession(ctx: CallContext): Promise<SessionInfo> {

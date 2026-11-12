@@ -9,10 +9,28 @@
 // value rather than storing unreadable plaintext.
 
 import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes } from "node:crypto";
+import { getConfigProperty } from "./config-store";
 import { getDb, getDbWrite, nowTimestamp } from "./db";
 
 function passphrase(): string | null {
-  return process.env.FB_INFO_SALT ?? process.env.FB_CALLBACK_SALT ?? null;
+  // Env wins (R5-2 deployment-value contract); when no salt env is
+  // set, fall back to config.php `info.salt` — the same fallback
+  // ratelimit.ts:290-295 already implements for its hash key (B-M4).
+  // Only info.salt: ratelimit also falls back to info.instance_id,
+  // but that is a hash key, not an encryption passphrase — decrypting
+  // with instance_id would never match PHP-written ciphertext.
+  // An empty env value falls through like an unset one. A config read
+  // that fails (unresolvable config path) leaves the call unkeyed
+  // instead of throwing, so decrypt/encrypt stay null-returning.
+  if (process.env.FB_INFO_SALT) return process.env.FB_INFO_SALT;
+  if (process.env.FB_CALLBACK_SALT) return process.env.FB_CALLBACK_SALT;
+  try {
+    const salt = getConfigProperty<string | null>("info.salt", null);
+    if (typeof salt === "string" && salt !== "") return salt;
+  } catch {
+    // Unresolvable config: unkeyed, as before.
+  }
+  return null;
 }
 
 function key(pass: string): Buffer {

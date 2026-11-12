@@ -463,13 +463,27 @@ async function rewriteSessionAttrs(sessionId: string, mutate: (attrs: Record<str
  * cart is re-keyed to the new session id first, mirroring PHP
  * Guest::login's transferFromOtherSession call — without it a cart
  * built as a guest is orphaned on the old session and checkout sees
- * an empty cart. */
+ * an empty cart. B-M2: PHP login regenerates the id but KEEPS the
+ * attribute bag, so a staff identity established before this client
+ * login survives in the new session row (and vice versa for
+ * loginAsAdmin). */
 async function loginClientSession(ctx: CallContext, row: ClientRow) {
   const token = ctx.session?.csrfToken ?? randomBytes(16).toString("hex");
   const id = randomBytes(16).toString("hex");
   const empty = phpSerialize({});
+  const attrs: Record<string, string | number | Record<string, string | number | null>> = {
+    csrf_token: token,
+    client_id: row.id,
+  };
+  if (ctx.session?.admin) {
+    attrs["admin"] = {
+      id: ctx.session.admin.id,
+      email: ctx.session.admin.email ?? null,
+      name: ctx.session.admin.name ?? null,
+    };
+  }
   const content =
-    `_sf2_attributes|${phpSerialize({ csrf_token: token, client_id: row.id })}_symfony_flashes|${empty}_sf2_meta|${empty}`;
+    `_sf2_attributes|${phpSerialize(attrs)}_symfony_flashes|${empty}_sf2_meta|${empty}`;
   await insertSession(id, content, Math.floor(Date.now() / 1000) + 86400);
   if (ctx.session) {
     await getDbWrite().prepare("UPDATE cart SET session_id = ? WHERE session_id = ?").run(id, ctx.session.id);
