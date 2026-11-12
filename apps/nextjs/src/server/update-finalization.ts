@@ -38,7 +38,11 @@
 //     mirroring SchemaSynchronizer.
 //   * Lock: PHP uses flock on update-finalization.lock; the TS tool uses
 //     an exclusive-create lock file removed in `finally` (same mutual
-//     exclusion for a single operator process; documented difference).
+//     exclusion for a single operator process), with the holder PID
+//     recorded in the file. A killed process never runs `finally`, so a
+//     lock whose holder is gone (or that never recorded a holder) is
+//     treated as stale and recovered on the next attempt; a live holder
+//     still blocks. See withLock/tryRecoverStaleLock.
 //   * clearCache / install-dir removal: no-ops in TS (no PHP cache dir,
 //     no install/ dir to remove); documented, not silently dropped.
 //   * The removed admin API endpoints (update_core, finalize_update,
@@ -523,14 +527,90 @@ export function availablePatchCount(): number {
   return 0;
 }
 
+/** Holder PID recorded in the lock file at creation (plain decimal). */
+function readLockPid(lockPath: string): number | null {
+  try {
+    const raw = fs.readFileSync(lockPath, "utf8").trim();
+    const m = /^(\d+)$/.exec(raw);
+    if (!m) return null;
+    const pid = Number(m[1]);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLockHolderAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // ESRCH: no such process (holder dead -> stale). EPERM: the process
+    // exists but is not signalable — alive. Any other error fails closed.
+    if ((e as NodeJS.ErrnoException)?.code === "ESRCH") return false;
+    return true;
+  }
+  // NOTE: no /proc cmdline cross-check here on purpose. A PID-reuse
+  // false positive (dead holder's PID recycled by an unrelated live
+  // process) only fails closed — finalization blocks until an operator
+  // deletes the lock, exactly as before this fix. A cmdline check would
+  // wrongly "recover" a lock held by a live non-Node holder process.
+}
+
+/**
+ * Stale-lock recovery. A lock file whose holder is gone (killed process,
+ * crash, OOM — `finally` never ran) or that never recorded a holder (an
+ * empty file left by a killed process or by the pre-PID format) is stale:
+ * remove it so finalization can proceed. A live holder still blocks.
+ * Returns true when the lock was removed (caller retries acquisition
+ * once); false when a live holder owns it or removal failed.
+ */
+function tryRecoverStaleLock(lockPath: string): boolean {
+  let pid = readLockPid(lockPath);
+  if (pid === null) {
+    // No holder recorded yet: give a just-created lock a moment to record
+    // its PID before treating it as abandoned (the create→write window).
+    try {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    } catch { /* Atomics.wait unavailable — proceed to re-read */ }
+    pid = readLockPid(lockPath);
+  }
+  if (pid !== null && isLockHolderAlive(pid)) return false;
+  try {
+    fs.rmSync(lockPath, { force: true });
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 function withLock<T>(installRoot: string, fn: () => T | Promise<T>): T | Promise<T> {
   const lockPath = lockFilePath(installRoot);
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const acquire = (): number => {
+    const fd = fs.openSync(lockPath, "wx");
+    try {
+      // Advisory only — the lock itself is the exclusion; a failed write
+      // must not break acquisition.
+      fs.writeSync(fd, `${process.pid}\n`);
+    } catch { /* ignore */ }
+    return fd;
+  };
   let fd: number;
   try {
-    fd = fs.openSync(lockPath, "wx");
-  } catch {
-    throw new Error("update-finalization: another finalization is already running (lock file exists)");
+    fd = acquire();
+  } catch (e) {
+    // Contention (EEXIST): recover a stale lock and retry once; a live
+    // holder, or a second contention (a real holder won the race), blocks.
+    if ((e as NodeJS.ErrnoException)?.code === "EEXIST" && tryRecoverStaleLock(lockPath)) {
+      try {
+        fd = acquire();
+      } catch {
+        throw new Error("update-finalization: another finalization is already running (lock file exists)");
+      }
+    } else {
+      throw new Error("update-finalization: another finalization is already running (lock file exists)");
+    }
   }
   const done = (result: T | Promise<T>): T | Promise<T> => {
     if (result instanceof Promise) {
@@ -590,7 +670,11 @@ export async function finalizePendingUpdate(
   const state = readState(installRoot);
   if (isCompleteForCurrentVersion(state)) return null;
   return withLock(installRoot, async () => {
-    const current = readState(installRoot);
+    // PHP finalizePendingUpdate() calls ensureCurrentVersionFinalization()
+    // inside the lock: a stale complete-for-an-older-version state becomes
+    // pending (source version-state-mismatch) and is finalized, instead of
+    // silently succeeding with the stale state untouched.
+    const current = ensureCurrentVersionFinalization(installRoot, configPath);
     if (current !== null && current.status === "pending") {
       return finalizeUpdateLocked(installRoot, configPath, db, platform, current);
     }
@@ -608,17 +692,20 @@ export async function finalizePendingUpdate(
 }
 
 /**
- * completeFinalization: null/already-complete -> writeCompleteState;
+ * completeFinalization: null/complete-for-current -> a FRESH
+ * writeCompleteState (no carried fields, matching PHP's no-arg call);
  * otherwise requires finalized (else the exact PHP message) and zero
  * pending patches, then restores maintenance mode and completes.
+ * A stale complete-for-an-older-version state is NOT complete-for-current,
+ * so it throws here — run finalize first (finalizeAndComplete does).
  */
 export function completeFinalization(
   installRoot: string,
   configPath: string,
 ): FinalizationState {
   const state = readState(installRoot);
-  if (state === null || state.status === "complete") {
-    return writeCompleteState(installRoot, state);
+  if (state === null || isCompleteForCurrentVersion(state)) {
+    return writeCompleteState(installRoot, null);
   }
   if (state.status !== "finalized") {
     throw new Error("Update finalization must be run before it can be completed.");
@@ -652,8 +739,12 @@ export async function finalizeAndComplete(
     const current = readState(installRoot);
     if (current !== null && (current.status === "pending" || current.status === "finalized")) {
       await finalizeUpdateLocked(installRoot, configPath, db, platform, current);
-    } else if (current === null) {
-      // No state at all: ensure() creates pending + maintenance ON first.
+    } else {
+      // No state at all, or a stale complete (e.g. complete for an older
+      // version): ensure() creates pending + maintenance ON first, so the
+      // update actually finalizes instead of silently succeeding. (PHP
+      // finalizeAndComplete() funnels through finalizeUpdate(), which
+      // ensures first; complete-for-current already returned above.)
       ensureCurrentVersionFinalization(installRoot, configPath);
       const pending = readState(installRoot)!;
       await finalizeUpdateLocked(installRoot, configPath, db, platform, pending);
