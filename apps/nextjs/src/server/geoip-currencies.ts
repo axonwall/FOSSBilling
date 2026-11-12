@@ -8,7 +8,10 @@
  * object builds name/flag/currencies from the MMDB iso_code via
  * exactly this table (GeoIP/Country.php); TS mirrors it so a
  * country record's currencies match PHP's for every iso_code.
- * Entries: 246. Regenerate with
+ * Entries: 249 (246 with currencies + AQ, GS, PS, which are valid
+ * CountryAlpha2 cases whose getCurrenciesAlpha3() match block has no
+ * arm and falls through to `default => []` — valid countries with an
+ * empty currency list, NOT IncompleteRecord). Regenerate with
  * ~/scratch/fossbilling/r5-logs/extract-geoip-currencies.py
  * (sources are the runtime install's vendor files; the repo
  * tree's src/ has no vendor dir checked in).
@@ -22,6 +25,7 @@ export const GEOIP_CURRENCIES: Record<string, readonly string[]> = {
   AL: ["ALL"],
   AM: ["AMD"],
   AO: ["AOA"],
+  AQ: [],
   AR: ["ARS"],
   AS: ["USD"],
   AT: ["EUR"],
@@ -102,6 +106,7 @@ export const GEOIP_CURRENCIES: Record<string, readonly string[]> = {
   GP: ["EUR"],
   GQ: ["XAF"],
   GR: ["EUR"],
+  GS: [],
   GT: ["GTQ"],
   GU: ["USD"],
   GW: ["XOF"],
@@ -194,6 +199,7 @@ export const GEOIP_CURRENCIES: Record<string, readonly string[]> = {
   PM: ["EUR"],
   PN: ["NZD"],
   PR: ["USD"],
+  PS: [],
   PT: ["EUR"],
   PW: ["USD"],
   PY: ["PYG"],

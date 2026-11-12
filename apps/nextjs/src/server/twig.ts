@@ -58,6 +58,102 @@ export function formatDateValue(v: unknown): string {
   return phpDateFormat("M j, Y", d);
 }
 
+export function formatDateTimeValue(v: unknown, args: string[] = [], ctx?: Ctx & { __baseUrl?: string; __currencyFormats?: Record<string, string> }): string {
+  // D-7: PHP's |format_datetime is twig/intl-extra over an
+  // IntlDateFormatter built from config i18n.date_format (MEDIUM)
+  // and i18n.time_format (SHORT) in the recipient/config timezone
+  // and locale (TwigFactory::configureRendering). Twig's date
+  // converter treats null/empty as "now", as formatDateValue does.
+  // TS has no per-recipient timezone plumbed through the renderer
+  // (the server runs TZ=UTC and the reference config timezone is
+  // UTC, so local time matches PHP here); an explicit timezone arg
+  // is honored when supplied. Args are positional:
+  // (dateFormat, timeFormat, timezone, locale), each a named
+  // style ('full'|'long'|'medium'|'short'|'none').
+  if (v === null || v === undefined || v === "") {
+    const now = new Date();
+    return formatDateTimeParts(now, args, ctx);
+  }
+  const d = new Date(String(v).replace(" ", "T"));
+  if (Number.isNaN(d.getTime())) return String(v);
+  return formatDateTimeParts(d, args, ctx);
+}
+
+function intlStyle(name: string | undefined, fallback: "medium" | "short"): "full" | "long" | "medium" | "short" | undefined {
+  if (name === undefined) return fallback;
+  const n = name.trim().toLowerCase();
+  if (n === "none") return undefined;
+  if (n === "full" || n === "long" || n === "medium" || n === "short") return n;
+  return fallback;
+}
+
+function formatDateTimeParts(d: Date, args: string[], ctx?: Ctx & { __baseUrl?: string; __currencyFormats?: Record<string, string> }): string {
+  const evalArg = (i: number): string | undefined => {
+    if (i >= args.length) return undefined;
+    const val = evalTerm(args[i], (ctx ?? {}) as Ctx);
+    return val === null || val === undefined ? undefined : String(val);
+  };
+  const dateStyle = intlStyle(evalArg(0), "medium");
+  const timeStyle = intlStyle(evalArg(1), "short");
+  const timeZone = evalArg(2);
+  const locale = evalArg(3) ?? "en-US";
+  const opts: Intl.DateTimeFormatOptions = {};
+  if (dateStyle) opts.dateStyle = dateStyle;
+  if (timeStyle) opts.timeStyle = timeStyle;
+  if (timeZone) opts.timeZone = timeZone;
+  let out: string;
+  try {
+    out = new Intl.DateTimeFormat(locale, opts).format(d);
+  } catch {
+    out = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(d);
+  }
+  // PHP's ext-intl/ICU renders a narrow no-break space (U+202F)
+  // before the AM/PM marker in en-US output ("12:00\u202fPM");
+  // Node's ICU renders a plain space there. Normalize to PHP's
+  // byte so queued email content is byte-identical (proven by the
+  // live suspension probe: the only content diff was this char).
+  if (/^en\b/i.test(locale)) out = out.replace(/ ([AP]M)(?![A-Za-z])/, "\u202F$1");
+  return out;
+}
+
+// D-6: PHP LegacyExtension::periodTitle -> guest system_period_title
+// -> System/Service::getPeriod -> Period::getPredefined titles, else
+// Period::getTitle ("Every N unit(s)"). null (LegacyExtension) -> '';
+// ''/'0' (Guest period_title) -> '-'. Invalid codes throw in PHP;
+// TS returns '-' here, matching the TS guest period_title endpoint
+// (system.ts) rather than failing the whole email render.
+const PERIOD_TITLES: Record<string, string> = {
+  "1W": "Every Week",
+  "1M": "Every Month",
+  "3M": "Every 3 Months",
+  "6M": "Every 6 Months",
+  "1Y": "Every Year",
+  "2Y": "Every 2 Years",
+  "3Y": "Every 3 Years",
+  "4Y": "Every 4 Years",
+  "5Y": "Every 5 Years",
+};
+
+const PERIOD_UNIT_RANGES: Record<string, [number, number, string, string]> = {
+  D: [1, 90, "day", "days"],
+  W: [1, 52, "week", "weeks"],
+  M: [1, 24, "month", "months"],
+  Y: [1, 5, "year", "years"],
+};
+
+export function periodTitleValue(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  const code = String(v);
+  if (code === "" || code === "0") return "-";
+  if (PERIOD_TITLES[code]) return PERIOD_TITLES[code];
+  const m = /^(\d+)([DWMY])$/i.exec(code);
+  if (!m) return "-";
+  const qty = parseInt(m[1], 10);
+  const range = PERIOD_UNIT_RANGES[m[2].toUpperCase()];
+  if (!range || qty < range[0] || qty > range[1]) return "-";
+  return `Every ${qty} ${qty === 1 ? range[2] : range[3]}`;
+}
+
 export function formatCurrencyValue(v: unknown, code: string, formats: Record<string, string>): string {
   const n = typeof v === "number" ? v : parseFloat(String(v ?? 0)) || 0;
   const num = n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -75,11 +171,15 @@ export function currencySymbol(code: string): string {
   return SYMBOLS[code] ?? code + " ";
 }
 
+// D-3: PHP daysleft is intval((strtotime - time()) / 86400) —
+// truncation toward zero, NOT ceil: 1.5 days left renders "1".
+// (Empty stays "" as before; PHP's null -> 0 is covered by the
+// in-tree |default('') guard, which yields "" on both stacks.)
 function daysLeft(v: unknown): string {
   if (!v) return "";
   const d = new Date(String(v).replace(" ", "T"));
   if (Number.isNaN(d.getTime())) return "";
-  const diff = Math.ceil((d.getTime() - Date.now()) / 86400000);
+  const diff = Math.trunc((d.getTime() - Date.now()) / 86400000);
   return String(diff);
 }
 
@@ -229,6 +329,12 @@ function evalFilterChain(expr: string, ctx: Ctx & { __baseUrl?: string; __curren
       case "format_date":
         value = formatDateValue(value);
         break;
+      case "format_datetime":
+        value = formatDateTimeValue(value, f.args, ctx);
+        break;
+      case "period_title":
+        value = periodTitleValue(value);
+        break;
       case "daysleft":
         value = daysLeft(value);
         break;
@@ -281,12 +387,38 @@ function truthy(v: unknown): boolean {
   return !(v === undefined || v === null || v === false || v === "" || v === 0 || (Array.isArray(v) && v.length === 0));
 }
 
+// D-5: PHP's `is defined` test is existence, independent of
+// truthiness: a present-but-falsy ("" / false / null-valued) key IS
+// defined; only a missing key is not. The old code fed the whole
+// "x is defined" string to the path lookup, so it was false for
+// present-truthy, present-falsy, and absent alike.
+function pathExists(ctx: Ctx, path: string): boolean {
+  let cur: unknown = ctx;
+  for (const part of path.split(".")) {
+    if (cur === null || cur === undefined || typeof cur !== "object") return false;
+    if (Array.isArray(cur)) {
+      const idx = Number(part);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return false;
+      cur = cur[idx];
+    } else {
+      if (!Object.hasOwn(cur as Record<string, unknown>, part)) return false;
+      cur = (cur as Record<string, unknown>)[part];
+    }
+  }
+  return true;
+}
+
 function evalCondition(cond: string, ctx: Ctx): boolean {
   // Twig "not" negation (in-tree: {% if not is_guest_ticket %} in
   // the staff_reply/staff_open/close templates). The old code fed
   // "not X" to lookup as a single path and always got falsy.
   const notM = cond.trim().match(/^not\s+(.+)$/s);
   if (notM) return !evalCondition(notM[1], ctx);
+  const defM = cond.trim().match(/^(.+?)\s+is\s+(not\s+)?defined\s*$/s);
+  if (defM) {
+    const exists = pathExists(ctx, defM[1].trim());
+    return defM[2] ? !exists : exists;
+  }
   const cmp = cond.match(/^(.*?)\s*(>=|<=|==|!=|>|<)\s*(.+)$/s);
   if (cmp) {
     const l = evalExpr(cmp[1], ctx);
@@ -483,11 +615,66 @@ export function renderTemplateStrict(template: string, ctx: Ctx): string {
   const KEYWORDS = new Set(["true", "false", "null", "not", "and", "or", "in", "is",
     "defined", "empty", "odd", "even", "divisible", "iterable", "mapping", "sequence",
     "same", "starts", "ends", "matches"]);
+  // D-4: flow sensitivity. PHP evaluates an {% if %} guard first
+  // and never touches a guarded echo, so an echo inside
+  // {% if x|default(false) %} or {% if x is defined %} must not
+  // throw for a missing x even though the static check cannot see
+  // the runtime value. Guard paths are the dotted paths a condition
+  // protects via |default or an `is defined` / `is not defined`
+  // test; an expression inside such a guard's body is exempt from
+  // the missing-key error for exactly that path (an `is defined`
+  // test also exempts its own condition expression). Else-branches
+  // get no exemption: there the guard is known false.
+  const guardPathsFor = (cond: string): Set<string> => {
+    const out = new Set<string>();
+    let gm: RegExpExecArray | null;
+    const defRe = /([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+is\s+(?:not\s+)?defined/g;
+    while ((gm = defRe.exec(cond)) !== null) out.add(gm[1]);
+    const dfltRe = /([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\|\s*default\b/g;
+    while ((gm = dfltRe.exec(cond)) !== null) out.add(gm[1]);
+    return out;
+  };
+  interface IfFrame { cond: string; bodyStart: number; elseStart: number | null; end: number }
+  const ifFrames: IfFrame[] = [];
+  {
+    const tagRe = /\{%\s*(if|else|endif)\b([\s\S]*?)%\}/g;
+    const stack: IfFrame[] = [];
+    let tm: RegExpExecArray | null;
+    while ((tm = tagRe.exec(template)) !== null) {
+      const tag = tm[1];
+      if (tag === "if") {
+        stack.push({ cond: tm[2].trim().replace(/^if\s+/, ""), bodyStart: tm.index + tm[0].length, elseStart: null, end: template.length });
+      } else if (tag === "else") {
+        if (stack.length) stack[stack.length - 1].elseStart = tm.index;
+      } else if (tag === "endif") {
+        const fr = stack.pop();
+        if (fr) { fr.end = tm.index; ifFrames.push(fr); }
+      }
+    }
+  }
+  const guardedAt = (offset: number): Set<string> => {
+    const out = new Set<string>();
+    for (const fr of ifFrames) {
+      const bodyEnd = fr.elseStart ?? fr.end;
+      if (offset >= fr.bodyStart && offset < bodyEnd) {
+        for (const p of guardPathsFor(fr.cond)) out.add(p);
+      }
+    }
+    return out;
+  };
   const exprRe = /\{\{(.*?)\}\}|\{%\s*if\s+(.*?)\s*%\}|\{%\s*for\s+\w+\s+in\s+(.*?)\s*%\}|\{%\s*set\s+\w+\s*=\s*(.*?)\s*%\}/gs;
   while ((m = exprRe.exec(template)) !== null) {
     const expr = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim();
     if (!expr) continue;
     if (/\|\s*default\b/.test(expr)) continue; // default() guards undefined
+    // Paths guarded by an enclosing if, or by an `is defined` /
+    // |default test inside this very expression.
+    const guarded = new Set<string>([...guardedAt(m.index), ...guardPathsFor(expr)]);
+    const isGuarded = (path: string): boolean => {
+      if (guarded.has(path)) return true;
+      for (const g of guarded) if (g.startsWith(path + ".")) return true;
+      return false;
+    };
     const base = expr.split("|")[0].replace(/'[^']*'|"[^"]*"/g, "");
     const idRe = /[A-Za-z_][\w]*/g;
     let im: RegExpExecArray | null;
@@ -496,17 +683,23 @@ export function renderTemplateStrict(template: string, ctx: Ctx): string {
       if (KEYWORDS.has(root)) continue;
       if (base.slice(0, im.index).trimEnd().endsWith(".")) continue; // attribute, not a root
       if (base.slice(im.index + root.length).trimStart().startsWith("(")) continue; // function call
-      if (!defined.has(root)) {
-        throw new Error(`Email template rendering error: Variable "${root}" does not exist in "__string_template__" at line ${lineOf(m.index)}.`);
-      }
       // Nested path on a context root: a missing key is a strict error too.
       const rest = base.slice(im.index + root.length);
       const pathMatch = /^((?:\.[A-Za-z_][\w]*)+)/.exec(rest);
+      const fullPath = pathMatch ? root + pathMatch[1] : root;
+      if (isGuarded(fullPath)) continue;
+      if (!defined.has(root)) {
+        throw new Error(`Email template rendering error: Variable "${root}" does not exist in "__string_template__" at line ${lineOf(m.index)}.`);
+      }
       if (pathMatch && root in ctx) {
         let cur: unknown = ctx[root];
-        for (const part of pathMatch[1].slice(1).split(".")) {
+        const parts = pathMatch[1].slice(1).split(".");
+        for (let pi = 0; pi < parts.length; pi++) {
+          const part = parts[pi];
           if (cur === null || cur === undefined || typeof cur !== "object"
             || !((cur as Record<string, unknown>)[part] !== undefined)) {
+            const pathSoFar = root + "." + parts.slice(0, pi + 1).join(".");
+            if (isGuarded(pathSoFar)) break;
             throw new Error(`Email template rendering error: Key "${part}" for array does not exist in "__string_template__" at line ${lineOf(m.index)}.`);
           }
           cur = (cur as Record<string, unknown>)[part];

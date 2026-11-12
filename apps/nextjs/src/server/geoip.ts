@@ -34,9 +34,12 @@ import { GEOIP_CURRENCIES } from "./geoip-currencies";
  * CountryAlpha2 table (geoip-currencies.ts, derived from the vendor
  * tree). TS uses Intl.DisplayNames (same CLDR family as ext-intl)
  * with the config locale (default en_US), falling back to the ISO
- * code exactly as PHP does when ext-intl is unavailable. An iso_code
- * missing from the record OR unknown to the standards table yields []
- * (PHP's IncompleteRecord path), never a partial object.
+ * code exactly as PHP does when ext-intl is unavailable. The table
+ * covers all 249 CountryAlpha2 cases, including AQ/GS/PS, which PHP's
+ * getCurrenciesAlpha3() resolves via `default => []` (valid countries
+ * with an empty currency list, D-1) — so an iso_code missing from the
+ * table is genuinely unknown to the standards enum (PHP's
+ * IncompleteRecord path) and yields [], never a partial object.
  *
  * Missing database (PHP behavior vs TS spec): PHP's MaxMind Reader
  * constructor throws InvalidArgumentException ('The file "..." does
