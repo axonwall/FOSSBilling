@@ -50,6 +50,7 @@ import {
   getDbWrite,
   insertInvoiceNote,
   insertInvoiceEvent,
+  insertOrderStatus,
   listInvoiceEvents,
   listOrders,
   nowTimestamp,
@@ -70,7 +71,7 @@ import {
 import { requirePermission } from "../permissions";
 import { getCompany } from "./system";
 import { randomBytes } from "node:crypto";
-import { activateOrderRow } from "./order";
+import { activateOrderRow, releaseReservedPromoRedemptionsForInvoice, releaseReservedStockForInvoice } from "./order";
 
 function randomHex(bytes: number): string {
   return randomBytes(bytes).toString("hex");
@@ -1730,7 +1731,9 @@ export async function refundInvoiceCore(inv: InvoiceRowFull, onlyLines: Set<numb
   // The credit amount is the note's own total with tax, computed
   // from the resolved (remaining-quantity) lines.
   const noteLines = resolved.map(({ item, qty }) => ({
-    price: -Math.abs(item.price),
+    // PHP negates the price (-(item price)): a -1 discount line
+    // becomes +1 on the credit note, not -1 (-Math.abs was wrong).
+    price: -item.price,
     quantity: qty,
     taxed: item.taxed,
   }));
@@ -1738,7 +1741,7 @@ export async function refundInvoiceCore(inv: InvoiceRowFull, onlyLines: Set<numb
   if (amount - remaining > 0.005) {
     throw new FbError(`Refund amount exceeds the remaining refundable amount of ${remaining}`);
   }
-  const serie = "CN-";
+  const serie = (await getSetting("invoice_cn_series")) || "CN-";
   // R6b: PHP numbers credit notes from the dedicated counter, not
   // MAX(nr)+1 (see reserveNumericParamValue).
   const nr = String(await reserveNumericParamValue("invoice_cn_starting_number", 1));
@@ -1762,13 +1765,17 @@ export async function refundInvoiceCore(inv: InvoiceRowFull, onlyLines: Set<numb
       type: l.type ?? "custom",
       rel_id: l.rel_id,
       refunded_item_id: l.id,
-      task: "void",
+      // PHP createRefundDocument copies the original line's task
+      // onto the credit-note line (an activate line stays
+      // 'activate'); the old hardcoded 'void' diverged on the
+      // s09 note lines (PHP activate vs TS void).
+      task: l.task ?? "void",
       status: "executed",
       title: l.title ?? "",
       period: l.period,
       quantity: qty,
       unit: l.unit,
-      price: -Math.abs(l.price),
+      price: -l.price,
       taxed: l.taxed ? 1 : 0,
     });
     // PHP sets charged = 1 (a boolean flag) on every credit-note
@@ -1979,7 +1986,7 @@ register("admin", "invoice", "debit", async (ctx: CallContext) => {
   // first write (nr claim + note creation) so the observable outcome
   // matches: error + nothing changed.
   await assertCountIncomeWritable(String(inv.currency ?? "USD"));
-  const serie = "DN-";
+  const serie = (await getSetting("invoice_dn_series")) || "DN-";
   // R6b: same counter rule as credit notes (invoice_dn_starting_number).
   const nr = String(await reserveNumericParamValue("invoice_dn_starting_number", 1));
   const noteId = await insertInvoiceNote(
@@ -2036,17 +2043,45 @@ register("admin", "invoice", "debit", async (ctx: CallContext) => {
   return noteId;
 });
 
+/**
+ * PHP Invoice\Service::cancelInvoice (state effects): void the
+ * invoice, release reserved promo/stock for the invoice, detach
+ * transactions, append the voided + reason notes, write the
+ * canceled journal event (snapshot + reason extra), and queue the
+ * cancel email only when invoice_send_cancel_email is '1'. Shared
+ * by the admin cancel handler and the cron expired-unpaid void
+ * path — both were missing the releases.
+ */
+export async function cancelInvoiceShared(inv: InvoiceRowFull, reason: string): Promise<void> {
+  await updateInvoiceFields(inv.id, {
+    status: "canceled",
+    notes: appendNote(inv.notes, "Invoice canceled (voided) without replacement."),
+  });
+  if (reason !== "") {
+    const afterFirst = await findInvoiceById(inv.id);
+    await updateInvoiceFields(inv.id, { notes: appendNote(afterFirst?.notes ?? null, reason) });
+  }
+  await releaseReservedPromoRedemptionsForInvoice(inv.id, "invoice_canceled");
+  await releaseReservedStockForInvoice(inv.id, "invoice_canceled");
+  await getDbWrite().prepare('UPDATE "transaction" SET invoice_id = NULL WHERE invoice_id = ?').run(inv.id);
+  const snapshot = (await buildJournalSnapshot(inv.id)) as Record<string, unknown>;
+  snapshot["reason"] = reason;
+  await insertInvoiceEvent(inv.id, "canceled", snapshot, { clientId: inv.client_id });
+  if ((await getSetting("invoice_send_cancel_email")) === "1") {
+    await queueInvoiceEmail("mod_invoice_canceled", inv.id);
+  }
+}
+
 register("admin", "invoice", "cancel", async (ctx: CallContext) => {
   requireAdmin(ctx);
   const inv = await getInvoiceOrThrow(ctx);
   if (!isCancellable(inv)) {
     throw new FbError("Only issued unpaid invoices can be canceled. Delete drafts, or refund paid invoices instead.");
   }
-  await updateInvoiceFields(inv.id, {
-    status: "canceled",
-    notes: appendNote(inv.notes, "Invoice canceled (voided) without replacement."),
-  });
-  await insertInvoiceEvent(inv.id, "canceled", { status: "canceled" });
+  // PHP cancelInvoice: reason from data, trimmed; the note is
+  // appended only when non-empty.
+  const reason = String(ctx.params["reason"] ?? "").trim();
+  await cancelInvoiceShared(inv, reason);
   return true;
 });
 
@@ -2306,56 +2341,120 @@ export async function runBatchPayWithCredits(clientId?: number): Promise<boolean
 // --- activate_paid ------------------------------------------------------------
 
 /**
- * Invoice\Service::doBatchPaidInvoiceActivation, bounded to the
- * order-driven shape the TS runner already had: pending_setup orders
- * whose paid invoice satisfies the 10-minute cutoff (paid_at NULL or
- * <= now-10min — a just-paid invoice is NOT activated on the same
- * run) are activated, and the order's activate-task items are marked
- * executed. Renew-task execution is a pinned gap (TS has order-renew
- * logic but wiring renew-task execution into the batch is a separate
- * piece); deposit/custom items are likewise not marked here (PHP
- * marks them executed unconditionally — since R6b the custom/deposit
- * branch below covers them; only renew-task execution stays a pinned
- * gap). Divergence,
- * proven by capture42 §I: a bare order with service_type NULL fails
- * PHP activation (mod_service('service') throws "Module service
- * does not have a service class") leaving attempts 1 + a note and
- * pending_setup, while TS activateOrderRow succeeds — parity39
- * asserts both shapes explicitly.
+ * Invoice\Service::doBatchPaidInvoiceActivation, item-driven as
+ * PHP's getAllNotExecutePaidItems + executeTask: every
+ * non-executed, non-failed item of a paid invoice past the
+ * 10-minute cutoff (paid_at NULL or <= now-10min) executes, in
+ * item-id order, with a per-item try/catch. A terminal `failed`
+ * item is never retried; no order link is needed, so an order
+ * whose unpaid_invoice_id was cleared still activates. Custom and
+ * deposit items mark executed unconditionally (executeTask does
+ * that too, and the cutoff now applies to them as well — the old
+ * blanket update ignored it). Renew-task execution stays a PINNED
+ * GAP: PHP renews the order here, TS leaves the item untouched
+ * rather than marking executed for work it did not do.
+ * Divergence, proven by capture42 §I: a bare order with
+ * service_type NULL fails PHP activation (mod_service('service')
+ * throws "Module service does not have a service class") leaving
+ * attempts 1 + a note and pending_setup, while TS activateOrderRow
+ * succeeds — parity39 asserts both shapes explicitly.
  */
+async function markPaidItemExecuted(itemId: number): Promise<void> {
+  await getDbWrite()
+    .prepare("UPDATE invoice_item SET status = 'executed', updated_at = ? WHERE id = ?")
+    .run(nowTimestamp(), itemId);
+}
+
+/** PHP ServiceInvoiceItem::recordTaskFailure: attempts + 1, and
+ * status failed at 3 attempts (MAX_TASK_ATTEMPTS). */
+async function recordPaidItemFailure(itemId: number, attempts: number, status: string): Promise<void> {
+  const next = attempts + 1;
+  await getDbWrite()
+    .prepare("UPDATE invoice_item SET attempts = ?, status = ?, updated_at = ? WHERE id = ?")
+    .run(next, next >= 3 ? "failed" : status, nowTimestamp(), itemId);
+}
+
+/** PHP ServiceInvoiceItem::executeTask for one paid-invoice item. */
+async function executePaidItem(item: {
+  id: number; invoice_id: number; type: string | null; rel_id: string | number | null;
+  task: string | null; status: string; attempts: number;
+}): Promise<void> {
+  // Claim: skip when the row is executed/failed by now (PHP
+  // re-reads the status under its row lock before executing).
+  const fresh = (await getDb()
+    .prepare("SELECT status, attempts FROM invoice_item WHERE id = ?")
+    .get(item.id)) as { status: string; attempts: number } | undefined;
+  if (!fresh || fresh.status === "executed" || fresh.status === "failed") return;
+  const status = fresh.status;
+  const attempts = fresh.attempts ?? 0;
+  if (item.type === "order") {
+    if (item.task === "renew") return; // pinned gap, see above
+    if (item.task === "activate") {
+      const orderId = parseInt(String(item.rel_id ?? ""), 10);
+      const order = Number.isFinite(orderId) ? await findOrderById(orderId) : undefined;
+      if (!order) {
+        // PHP: 'Could not activate proforma item. Order :id not
+        // found' → taskFailed → recordTaskFailure, no status note.
+        await recordPaidItemFailure(item.id, attempts, status);
+        return;
+      }
+      const product = order.product_id ? await findProductById(order.product_id) : undefined;
+      if (!product) {
+        await recordPaidItemFailure(item.id, attempts, status);
+        return;
+      }
+      if (product.setup !== "after_payment") {
+        // PHP runs the activation only for after_payment products;
+        // the item still marks executed (no failure recorded).
+        await markPaidItemExecuted(item.id);
+        return;
+      }
+      try {
+        await activateOrderRow(order);
+      } catch (e) {
+        // PHP: log + saveStatusChange with the order's current
+        // status ('Order could not be activated due to error: ...')
+        // + recordTaskFailure.
+        const message = e instanceof Error ? e.message : String(e);
+        await insertOrderStatus(order.id, order.status, `Order could not be activated due to error: ${message}.`);
+        await recordPaidItemFailure(item.id, attempts, status);
+        return;
+      }
+      await markPaidItemExecuted(item.id);
+      return;
+    }
+    // Any other order task: PHP's switch default does nothing and
+    // the item still marks executed (no failure).
+    await markPaidItemExecuted(item.id);
+    return;
+  }
+  // Custom / deposit (and any other type): executeTask marks
+  // executed unconditionally.
+  await markPaidItemExecuted(item.id);
+}
+
 export async function runBatchActivatePaid(): Promise<void> {
   const cutoff = new Date(Date.now() - 10 * 60 * 1000).toISOString().slice(0, 19).replace("T", " ");
-  const pending = await listOrders({ status: "pending_setup" });
-  for (const order of pending) {
-    if (!order.unpaid_invoice_id) continue;
-    const inv = await findInvoiceById(order.unpaid_invoice_id);
-    if (!inv || inv.status !== "paid") continue;
-    if (inv.paid_at !== null && inv.paid_at !== undefined && inv.paid_at > cutoff) continue;
-    await activateOrderRow(order);
-    await getDbWrite()
-      .prepare(
-        `UPDATE invoice_item SET status = 'executed', updated_at = ?
-         WHERE invoice_id = ? AND type = 'order' AND CAST(rel_id AS INTEGER) = ?
-           AND task = 'activate' AND status NOT IN ('executed', 'failed')`,
-      )
-      .run(nowTimestamp(), inv.id, order.id);
-  }
-  // R6b: PHP's doBatchPaidInvoiceActivation executes EVERY
-  // non-executed item of every paid invoice (Service.php:4125-4165),
-  // and executeTask marks custom + deposit items executed
-  // unconditionally (ServiceInvoiceItem.php:193-205). The order loop
-  // above never touched them, so the 106 custom/void items of paid
-  // reference invoices never executed on TS — the shadow harness
-  // caught it. Order-task items keep the order-driven path above
-  // (renew-task execution remains a pinned gap).
-  await getDbWrite()
+  const items = (await getDb()
     .prepare(
-      `UPDATE invoice_item SET status = 'executed', updated_at = ?
-       WHERE status NOT IN ('executed', 'failed')
-         AND type IN ('custom', 'deposit')
-         AND invoice_id IN (SELECT id FROM invoice WHERE status = 'paid')`,
+      `SELECT ii.id, ii.invoice_id, ii.type, ii.rel_id, ii.task, ii.status, ii.attempts
+       FROM invoice_item ii INNER JOIN invoice i ON i.id = ii.invoice_id
+       WHERE ii.status NOT IN ('executed', 'failed') AND i.status = 'paid'
+         AND (i.paid_at IS NULL OR i.paid_at <= ?) ORDER BY ii.id`,
     )
-    .run(nowTimestamp());
+    .all(cutoff)) as unknown as {
+    id: number; invoice_id: number; type: string | null; rel_id: string | number | null;
+    task: string | null; status: string; attempts: number;
+  }[];
+  for (const item of items) {
+    try {
+      await executePaidItem(item);
+    } catch (e) {
+      // PHP catches per item (only a closed EntityManager stops
+      // the batch); log and continue with the next item.
+      cronLog("invoice_batch_activate_paid", `Failed to execute invoice item #${item.id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
 }
 
 // --- generate -----------------------------------------------------------------
@@ -2977,24 +3076,18 @@ export async function removeExpiredUnpaidInvoices(): Promise<void> {
       if (!fresh) continue;
       if (isInvoiceCancellableRow(fresh)) {
         const reason = `Expired unpaid — automatically voided after ${days} days.`;
-        await updateInvoiceFields(fresh.id, {
-          status: "canceled",
-          notes: appendNote(fresh.notes, "Invoice canceled (voided) without replacement."),
-        });
-        const afterFirst = await findInvoiceById(fresh.id);
-        await updateInvoiceFields(fresh.id, { notes: appendNote(afterFirst?.notes ?? null, reason) });
-        await getDbWrite().prepare('UPDATE "transaction" SET invoice_id = NULL WHERE invoice_id = ?').run(fresh.id);
-        const snapshot = (await buildJournalSnapshot(fresh.id)) as Record<string, unknown>;
-        snapshot["reason"] = reason;
-        await insertInvoiceEvent(fresh.id, "canceled", snapshot, { clientId: fresh.client_id });
-        if ((await getSetting("invoice_send_cancel_email")) === "1") {
-          await queueInvoiceEmail("mod_invoice_canceled", fresh.id);
-        }
+        // cancelInvoice: void + promo/stock release + tx detach +
+        // canceled journal event + gated cancel email.
+        await cancelInvoiceShared(fresh, reason);
       } else if (
         !fresh.issued && fresh.status === "unpaid" &&
         fresh.credit_note_for_invoice_id === null && fresh.debit_note_for_invoice_id === null &&
         fresh.replaces_invoice_id === null && fresh.replaced_by_invoice_id === null
       ) {
+        // rmInvoice: releases first (reason invoice_deleted), then
+        // order unlink + tx detach + item/event/invoice delete.
+        await releaseReservedPromoRedemptionsForInvoice(fresh.id, "invoice_deleted");
+        await releaseReservedStockForInvoice(fresh.id, "invoice_deleted");
         await getDbWrite().prepare("UPDATE client_order SET unpaid_invoice_id = NULL WHERE unpaid_invoice_id = ?").run(fresh.id);
         await getDbWrite().prepare('UPDATE "transaction" SET invoice_id = NULL WHERE invoice_id = ?').run(fresh.id);
         await getDbWrite().prepare("DELETE FROM invoice_item WHERE invoice_id = ?").run(fresh.id);
