@@ -610,6 +610,159 @@ export async function runBatchSuspendExpired(): Promise<void> {
 }
 
 /**
+ * PHP Product\Service::releasePromoRedemptions: reserved
+ * redemptions for one order (any phase) move to released with the
+ * given reason; promo.used decrements only for checkout-phase
+ * redemptions (never below 0).
+ */
+export async function releaseReservedPromoRedemptionsForOrder(orderId: number, reason: string): Promise<void> {
+  const w = getDbWrite();
+  const reserved = (await getDb()
+    .prepare("SELECT id, promo_id, phase FROM promo_redemption WHERE client_order_id = ? AND status = 'reserved'")
+    .all(orderId)) as { id: number; promo_id: number; phase: string }[];
+  if (reserved.length === 0) return;
+  const now = nowTimestamp();
+  const checkoutCounts = new Map<number, number>();
+  for (const r of reserved) {
+    await w.prepare("UPDATE promo_redemption SET status = 'released', released_at = ?, release_reason = ?, updated_at = ? WHERE id = ?").run(now, reason, now, r.id);
+    if (r.phase === "checkout") checkoutCounts.set(r.promo_id, (checkoutCounts.get(r.promo_id) ?? 0) + 1);
+  }
+  for (const [promoId, count] of checkoutCounts) {
+    await w.prepare("UPDATE promo SET used = MAX(COALESCE(used, 0) - ?, 0), updated_at = ? WHERE id = ?").run(count, now, promoId);
+  }
+}
+
+/** PHP Product\Service::releaseReservedPromoRedemptionsForInvoice:
+ * reserved redemptions pointing at the invoice (any order/phase)
+ * move to released with the given reason; promo.used decrements
+ * only for checkout-phase redemptions. */
+export async function releaseReservedPromoRedemptionsForInvoice(invoiceId: number, reason: string): Promise<void> {
+  const w = getDbWrite();
+  const reserved = (await getDb()
+    .prepare("SELECT id, promo_id, phase FROM promo_redemption WHERE invoice_id = ? AND status = 'reserved'")
+    .all(invoiceId)) as { id: number; promo_id: number; phase: string }[];
+  if (reserved.length === 0) return;
+  const now = nowTimestamp();
+  const checkoutCounts = new Map<number, number>();
+  for (const r of reserved) {
+    await w.prepare("UPDATE promo_redemption SET status = 'released', released_at = ?, release_reason = ?, updated_at = ? WHERE id = ?").run(now, reason, now, r.id);
+    if (r.phase === "checkout") checkoutCounts.set(r.promo_id, (checkoutCounts.get(r.promo_id) ?? 0) + 1);
+  }
+  for (const [promoId, count] of checkoutCounts) {
+    await w.prepare("UPDATE promo SET used = MAX(COALESCE(used, 0) - ?, 0), updated_at = ? WHERE id = ?").run(count, now, promoId);
+  }
+}
+
+/**
+ * PHP Product\Service::releaseReservedStockForOrder: the
+ * stock_reserved_qty meta authorizes a stock increment, and the
+ * meta row is deleted either way (a concurrent release already
+ * claimed it when the delete affects 0 rows, or the quantity is
+ * not positive). No product, no increment.
+ */
+export async function releaseReservedStockForOrder(order: OrderRowFull, reason: string): Promise<void> {
+  void reason; // PHP logs the reason; the TS row carries no reason column.
+  const w = getDbWrite();
+  const meta = (await getDb().prepare("SELECT id, value FROM client_order_meta WHERE client_order_id = ? AND name = 'stock_reserved_qty'").get(order.id)) as
+    | { id: number; value: string }
+    | undefined;
+  if (!meta) return;
+  const qty = parseInt(meta.value, 10) || 0;
+  const deleted = await w.prepare("DELETE FROM client_order_meta WHERE id = ?").run(meta.id);
+  if (deleted.changes === 0 || qty <= 0) return;
+  if (!order.product_id) return;
+  await w.prepare("UPDATE product SET quantity_in_stock = COALESCE(quantity_in_stock, 0) + ? WHERE id = ?").run(qty, order.product_id);
+}
+
+/** PHP Product\Service::releaseReservedStockForInvoice: every order
+ * whose unpaid_invoice_id points at the invoice releases its
+ * reserved stock. */
+export async function releaseReservedStockForInvoice(invoiceId: number, reason: string): Promise<void> {
+  const orders = (await getDb().prepare("SELECT * FROM client_order WHERE unpaid_invoice_id = ?").all(invoiceId)) as unknown as OrderRowFull[];
+  for (const o of orders) await releaseReservedStockForOrder(o, reason);
+}
+
+/**
+ * PHP Invoice\ServiceSubscription::cancelForOrder: every
+ * subscription joined to this order via an order invoice item
+ * (rel_type invoice, any status) is canceled. The gateway cancel
+ * is a no-op here: PHP returns early for an empty sid, and TS has
+ * no live gateway adapters to call for a non-empty one (the row
+ * still moves to canceled, as unsubscribe does).
+ */
+export async function cancelSubscriptionsForOrder(orderId: number): Promise<void> {
+  const rows = (await getDb()
+    .prepare(
+      `SELECT DISTINCT s.id FROM subscription s INNER JOIN invoice_item ii ON ii.invoice_id = s.rel_id
+       WHERE s.rel_type = 'invoice' AND ii.type = 'order' AND CAST(ii.rel_id AS INTEGER) = ?`,
+    )
+    .all(orderId)) as unknown as { id: number }[];
+  for (const r of rows) {
+    await getDbWrite().prepare("UPDATE subscription SET status = 'canceled', updated_at = ? WHERE id = ?").run(nowTimestamp(), r.id);
+  }
+}
+
+/**
+ * PHP Order\Service::beginCancellation → _callOnService(order,
+ * ACTION_CANCEL). For custom orders the service_custom row must
+ * exist (Servicecustom::_getOrderService throws 'Order :id has no
+ * active service'); a null-plugin custom service is a no-op in PHP
+ * (callOnAdapter returns null) and TS runs no plugin adapters
+ * either. Other built-in types (hosting, domain, ...) need their
+ * service module's remote teardown, which the TS seam cannot run —
+ * the same documented gap as the suspend path — so they proceed
+ * here. A missing service_type fails in PHP (mod_service('service')
+ * throws 'Module service does not have a service class'), so it
+ * throws here too.
+ */
+export async function callServiceCancel(order: OrderRowFull): Promise<void> {
+  if (!order.service_type) {
+    throw new FbError("Module service does not have a service class");
+  }
+  if (order.service_type !== "custom") return;
+  if (order.service_id === null || order.service_id === undefined) {
+    throw new FbError(`Order ${order.id} has no active service`);
+  }
+  const row = await getDb().prepare("SELECT id FROM service_custom WHERE id = ?").get(order.service_id);
+  if (!row) {
+    throw new FbError(`Order ${order.id} has no active service`);
+  }
+}
+
+/**
+ * PHP Order\Service::cancelFromOrder (minus the event dispatches,
+ * which the TS seam does not model): assert → service cancel →
+ * gateway-subscription cancel → completeCancellation (status,
+ * reason, canceled_at, expires_at/suspended_at null, delete the
+ * cancel_at_period_end meta) → promo/stock release → status row.
+ * The status note matches PHP saveStatusChange: 'Order canceled'
+ * with no reason, else 'Canceled order for ' + reason. A service
+ * throw aborts before any state change, exactly as PHP's
+ * beginCancellation precedes completeCancellation. Shared by the
+ * admin cancel handler and batch_cancel_suspended.
+ */
+export async function cancelOrderFull(order: OrderRowFull, reason: string | null): Promise<void> {
+  if (["canceled", "pending_setup", "failed_setup"].includes(order.status)) {
+    throw new FbError(`Cannot cancel ${order.status} order`);
+  }
+  await callServiceCancel(order);
+  await cancelSubscriptionsForOrder(order.id);
+  await updateOrderRow(order.id, {
+    status: "canceled",
+    reason,
+    canceled_at: nowTimestamp(),
+    expires_at: null,
+    suspended_at: null,
+  });
+  await getDbWrite()
+    .prepare("DELETE FROM client_order_meta WHERE client_order_id = ? AND name = 'cancel_at_period_end'")
+    .run(order.id);
+  await releaseReservedPromoRedemptionsForOrder(order.id, "order_canceled");
+  await releaseReservedStockForOrder(order, "order_canceled");
+  await insertOrderStatus(order.id, "canceled", reason === null ? "Order canceled" : `Canceled order for ${reason}`);
+}
+
+/**
  * Order\Service::batchCancelSuspended, fixed: the mod_order config
  * GATE (batch_cancel_suspended falsy/missing → return false, NO
  * cancels — on the reference, with no mod_order config, PHP is a
@@ -617,10 +770,10 @@ export async function runBatchSuspendExpired(): Promise<void> {
  * zone-aware today minus config days (default 7, negative → 7);
  * suspended_at < cutoff, ORDER BY id DESC; reason from config
  * (null → 'Order canceled', else 'Canceled order for ' + reason).
- * cancelFromOrder also nulls expires_at/suspended_at and deletes
- * the cancel_at_period_end meta — mirrored here. Subscription-cancel
- * + promo/stock-release internals are no-ops on reference-like
- * orders (no subscriptions/redemptions on crafted orders).
+ * Cancellation itself runs through cancelFromOrder (shared
+ * cancelOrderFull): a custom order with no service_custom row
+ * throws 'has no active service' and the per-order catch leaves it
+ * suspended, and reserved promos/stock are released on cancel.
  */
 export async function runBatchCancelSuspended(): Promise<boolean> {
   const config = await readExtensionConfig("mod_order");
@@ -636,17 +789,7 @@ export async function runBatchCancelSuspended(): Promise<boolean> {
     try {
       const order = await findOrderById(r.id);
       if (!order) throw new FbError("Order not found");
-      await updateOrderRow(order.id, {
-        status: "canceled",
-        reason,
-        canceled_at: nowTimestamp(),
-        expires_at: null,
-        suspended_at: null,
-      });
-      await getDbWrite()
-        .prepare("DELETE FROM client_order_meta WHERE client_order_id = ? AND name = 'cancel_at_period_end'")
-        .run(order.id);
-      await insertOrderStatus(order.id, "canceled", reason === null ? "Order canceled" : `Canceled order for ${reason}`);
+      await cancelOrderFull(order, reason);
     } catch (e) {
       console.error(`[cron] batchCancelSuspended order #${r.id}: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -774,14 +917,10 @@ register("admin", "order", "unsuspend", async (ctx: CallContext) => {
 register("admin", "order", "cancel", async (ctx: CallContext) => {
   requireAdmin(ctx);
   const order = await getOrderOrThrow(ctx);
-  if (order.status === "pending_setup") {
-    throw new FbError("Cannot cancel pending_setup order");
-  }
-  if (order.status === "canceled") {
-    throw new FbError("Order is already canceled");
-  }
-  await updateOrderRow(order.id, { status: "canceled", canceled_at: fmtTs(new Date()) });
-  await insertOrderStatus(order.id, "canceled", ctx.params["reason"] ?? "Order canceled");
+  // PHP Admin::cancel passes reason through to cancelFromOrder
+  // (cancel_at_period_end scheduling is a separate path the TS
+  // seam does not implement — see cancelOrderFull).
+  await cancelOrderFull(order, ctx.params["reason"] ?? null);
   return true;
 });
 
@@ -808,33 +947,11 @@ export async function deleteOrderFull(order: OrderRowFull, forceDelete = false):
   if (order.status === "pending_setup") {
     await w.prepare("DELETE FROM invoice_item WHERE rel_id = ? AND status = 'pending_payment'").run(String(order.id));
   }
-  // Release reserved promo redemptions (any phase) + decrement usage
-  // for checkout-phase ones, mirroring releasePromoRedemptions.
-  const reserved = await getDb()
-    .prepare("SELECT id, promo_id, phase FROM promo_redemption WHERE client_order_id = ? AND status = 'reserved'")
-    .all(order.id) as { id: number; promo_id: number; phase: string }[];
-  if (reserved.length) {
-    const now = fmtTs(new Date());
-    const checkoutCounts = new Map<number, number>();
-    for (const r of reserved) {
-      await w.prepare("UPDATE promo_redemption SET status = 'released', released_at = ?, release_reason = 'order_deleted', updated_at = ? WHERE id = ?").run(now, now, r.id);
-      if (r.phase === "checkout") checkoutCounts.set(r.promo_id, (checkoutCounts.get(r.promo_id) ?? 0) + 1);
-    }
-    for (const [promoId, count] of checkoutCounts) {
-      await w.prepare("UPDATE promo SET used = MAX(COALESCE(used, 0) - ?, 0), updated_at = ? WHERE id = ?").run(count, now, promoId);
-    }
-  }
-  // Release a stock reservation, if one was recorded in order meta.
-  const meta = await getDb().prepare("SELECT id, value FROM client_order_meta WHERE client_order_id = ? AND name = 'stock_reserved_qty'").get(order.id) as
-    | { id: number; value: string }
-    | undefined;
-  if (meta) {
-    const qty = parseInt(meta.value, 10) || 0;
-    await w.prepare("DELETE FROM client_order_meta WHERE id = ?").run(meta.id);
-    if (qty > 0 && order.product_id) {
-      await w.prepare("UPDATE product SET quantity_in_stock = COALESCE(quantity_in_stock, 0) + ? WHERE id = ?").run(qty, order.product_id);
-    }
-  }
+  // Release reserved promo redemptions + stock, mirroring
+  // releaseReservedPromoRedemptionsForOrder /
+  // releaseReservedStockForOrder with the deletion reason.
+  await releaseReservedPromoRedemptionsForOrder(order.id, "order_deleted");
+  await releaseReservedStockForOrder(order, "order_deleted");
   await w.prepare("DELETE FROM client_order_status WHERE client_order_id = ?").run(order.id);
   await w.prepare("DELETE FROM client_order_meta WHERE client_order_id = ?").run(order.id);
   if (order.service_type === "custom" && order.service_id !== null) {
