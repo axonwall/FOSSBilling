@@ -57,6 +57,22 @@ export const FINALIZATION_RUNNER_MESSAGE =
   "Update finalization is pending. Cron jobs are paused until finalization is completed.";
 
 function finalizationStatePath(): string | null {
+  // PHP: PATH_DATA = Config::getProperty('path_data'); the state file
+  // lives in PATH_DATA. The config is the source of truth — the
+  // DB-path derivation below only covers configs without path_data.
+  // It must NOT be the primary derivation: a fresh install's DB sits
+  // at <installRoot>/fresh.sqlite (not under data/), so
+  // dirname(dirname(db)) points at the install root's PARENT and the
+  // complete state file at <installRoot>/data/ is never read — the
+  // fresh server then 503s every admin call (parity46 C5).
+  try {
+    const pd = getConfigProperty<string | null>("path_data", null);
+    if (typeof pd === "string" && pd.length > 0) {
+      return join(pd, "update-finalization.json");
+    }
+  } catch {
+    // Unreadable config: fall through to the DB derivation.
+  }
   const dbPath = process.env.FB_DATABASE_PATH;
   if (!dbPath) return null;
   // PATH_DATA = dirname(dirname(FB_DATABASE_PATH)); state file lives in data/.
