@@ -40,12 +40,13 @@ export default async function ClientHome() {
         </section>
       ) : (
         <p className="mt-6 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm">
-          PHP API unreachable{apiError ? `: ${apiError}` : ""}. Start FOSSBilling and set
-          FOSSBILLING_URL.
+          API unreachable{apiError ? `: ${apiError}` : ""}. Start the Next.js server.
         </p>
       )}
 
       <nav className="mt-6 flex gap-4 text-sm text-blue-700 underline">
+        <Link href="/products">Browse products</Link>
+        <Link href="/cart">Cart</Link>
         <Link href="/dashboard">Dashboard</Link>
         <Link href="/invoices">My invoices</Link>
         <Link href="/login">Sign in</Link>
