@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { clientApi } from "@/lib/fossbilling";
 import { sessionOpts } from "@/lib/session";
+import PayInvoiceForm from "./PayInvoiceForm";
 
 export const dynamic = "force-dynamic";
 
@@ -121,6 +122,12 @@ export default async function InvoiceDetailPage({ params }: { params: Promise<{ 
               </tr>
             </tfoot>
           </table>
+          <PayInvoiceForm
+            hash={hash}
+            status={inv.status}
+            total={inv.total}
+            currency={inv.currency}
+          />
         </>
       )}
     </main>
