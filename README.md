@@ -1,3 +1,5 @@
+> **Scope Freeze Notice:** This `axonwall/FOSSBilling` fork is maintained **strictly for legacy WebHosting.coop hosting billing**. All new **EluvixOS**, **Eluvix Router**, **WatchTalk**, and **DeckNexus** SKUs, subscriptions, and licensing live in **Billama 4.1 (`billamabilling/billama`)**. Do not add new ecosystem product SKUs to this repository.
+
 <h1 align="center">
   <br>
   <a href="https://fossbilling.org/">
